@@ -1469,7 +1469,7 @@ async function startServer() {
   // PUBLIC UNAUTHENTICATED VIDEO METADATA API (/api/v1/*)
   // =========================================================================
   const publicApiRateBucket = new Map<string, { count: number; resetAt: number }>();
-  const PUBLIC_API_RATE_LIMIT = 60; // requests per minute per IP
+  const PUBLIC_API_RATE_LIMIT = 100; // requests per minute per IP
   const PUBLIC_API_WINDOW_MS = 60 * 1000;
 
   app.use('/api/v1', (req, res, next) => {

@@ -4,6 +4,7 @@ import {
   BookOpen, ShieldOff, ShieldCheck, ExternalLink, Code, Layers,
   AlertCircle, Braces, Zap
 } from 'lucide-react';
+import { setCachedMovie } from '../utils/localCache';
 
 interface ApiDocsPageProps {
   publicApiEnabled: boolean;
@@ -58,7 +59,7 @@ export default function ApiDocsPage({
 - Extract codes from text: POST ${apiBase}/extract with JSON {"text": "..."}
 - OpenAPI spec: GET ${apiBase}/openapi.json
 Response JSON has {"success": true, "cached": boolean, "data": { code, contentId, title, actress, actresses[], releaseDate, runtime, studio, director, series, genres[], coverUrl, samples[], movieUrl, description }}.
-Always URL-encode video codes, check "success": true, and handle 400 (invalid code), 404 (not found), and 429 (rate limit: 60 req/min).`;
+Always URL-encode video codes, check "success": true, and handle 400 (invalid code), 404 (not found), and 429 (rate limit: 100 req/min).`;
     }
 
     if (promptFormat === 'tool_json') {
@@ -132,7 +133,7 @@ Use this public REST API to look up full metadata, cover artwork URLs, and previ
 - **Base URL:** \`${apiBase}\`
 - **Authentication:** **None required** (public open endpoint, CORS enabled)
 - **OpenAPI 3.0 Spec:** \`${apiBase}/openapi.json\`
-- **Rate Limit:** 60 requests/minute per IP (cached responses return immediately)
+- **Rate Limit:** 100 requests/minute per IP (cached responses return immediately)
 
 ## Available Endpoints
 
@@ -237,6 +238,15 @@ Use this public REST API to look up full metadata, cover artwork URLs, and previ
       setPlaygroundStatus(res.status);
       setPlaygroundLatency(elapsed);
       setPlaygroundResponse(data);
+
+      // Also save single lookup results into browser local cache memory
+      if (data?.success && data?.data?.code) {
+        setCachedMovie(data.data.code, data.data);
+      } else if (data?.success && Array.isArray(data?.results)) {
+        for (const item of data.results) {
+          if (item?.code) setCachedMovie(item.code, item);
+        }
+      }
     } catch (err: any) {
       setPlaygroundError(err?.message || 'Request failed');
       setPlaygroundResponse(null);
@@ -408,7 +418,7 @@ print("Found:", batch["found"])`;
 
             <div className="text-[11px] text-slate-400 leading-relaxed border-t border-slate-800/80 pt-3">
               {publicApiEnabled
-                ? 'Anyone can query /api/v1/* without an API key or login. CORS is enabled and rate-limited to 60 req/min per IP.'
+                ? 'Anyone can query /api/v1/* without an API key or login. CORS is enabled and rate-limited to 100 req/min per IP.'
                 : 'External requests to /api/v1/* return 403 Forbidden until you re-enable public access.'}
             </div>
           </div>
@@ -799,7 +809,7 @@ print("Found:", batch["found"])`;
             <ul className="space-y-1.5 list-disc list-inside text-[11px]">
               <li><strong className="text-slate-200">Zero Auth Required:</strong> CORS enabled for external apps &amp; browsers.</li>
               <li><strong className="text-slate-200">10-Minute Cache:</strong> Repeated lookups return instantly (<code className="text-cyan-400">cached: true</code>).</li>
-              <li><strong className="text-slate-200">Fair Usage Limits:</strong> 60 requests/min per IP and max 10 codes per batch.</li>
+              <li><strong className="text-slate-200">Fair Usage Limits:</strong> 100 requests/min per IP and max 10 codes per batch.</li>
               <li><strong className="text-slate-200">Kill Switch:</strong> Toggle public access on/off anytime from this page.</li>
             </ul>
           </div>

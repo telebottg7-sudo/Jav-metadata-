@@ -4,9 +4,17 @@ import {
   Copy, Check, Send, ShieldCheck, Layers, Zap, AlertCircle, Key, 
   Radio, RadioTower, Sparkles, MessageSquare, Terminal, ExternalLink, ArrowRight,
   ListFilter, Clock, CheckCircle, XCircle, Trash2, Sliders, FileText,
-  Menu, X, ChevronLeft, ChevronRight, Activity, Globe
+  Menu, X, ChevronLeft, ChevronRight, Activity, Globe, Database
 } from 'lucide-react';
 import ApiDocsPage from './components/ApiDocsPage';
+import {
+  loadSavedEnv,
+  saveEnvPatch,
+  getCachedMovie,
+  setCachedMovie,
+  getMovieCacheStats,
+  clearMovieCache,
+} from './utils/localCache';
 
 export interface BulkItem {
   id: string;
@@ -63,29 +71,33 @@ interface SimulatedItem {
 }
 
 export default function App() {
+  const initialEnv = useRef(loadSavedEnv()).current;
+
   const [activeTab, setActiveTab] = useState<'thumbnail_downloader' | 'api_docs' | 'bot_control' | 'rules' | 'simulator' | 'code' | 'logs'>(() => {
     if (typeof window !== 'undefined' && window.location.pathname.startsWith('/api-docs')) {
       return 'api_docs';
     }
-    return 'thumbnail_downloader';
+    return initialEnv.activeTab || 'thumbnail_downloader';
   });
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [tokenInput, setTokenInput] = useState('');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => Boolean(initialEnv.sidebarCollapsed));
+  const [tokenInput, setTokenInput] = useState(() => initialEnv.botToken || '');
   const [isRunning, setIsRunning] = useState(false);
   const [botInfo, setBotInfo] = useState<{ id: number; first_name: string; username: string } | null>(null);
-  const [lookupCode, setLookupCode] = useState('ROYD-143');
+  const [lookupCode, setLookupCode] = useState(() => initialEnv.lookupCode || 'ROYD-143');
   const [lookupLoading, setLookupLoading] = useState(false);
-  const [lookupResult, setLookupResult] = useState<any>(null);
-  const [uploadChatId, setUploadChatId] = useState('');
+  const [lookupResult, setLookupResult] = useState<any>(() => getCachedMovie(initialEnv.lookupCode || 'ROYD-143'));
+  const [lookupFromCache, setLookupFromCache] = useState<boolean>(() => Boolean(getCachedMovie(initialEnv.lookupCode || 'ROYD-143')));
+  const [cacheStats, setCacheStats] = useState(() => getMovieCacheStats());
+  const [uploadChatId, setUploadChatId] = useState(() => initialEnv.lastChatId || '');
   const [uploadLoading, setUploadLoading] = useState(false);
   const [uploadMsg, setUploadMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Auto Bulk Downloader state
-  const [downloadSubMode, setDownloadSubMode] = useState<'single' | 'bulk'>('single');
-  const [bulkTargetType, setBulkTargetType] = useState<'thumbnails' | 'screenshots'>('thumbnails');
-  const [bulkInput, setBulkInput] = useState('ROYD-143\nSONE-763\nSSIS-088\nIPX-123\nMIDE-456');
-  const [bulkDelay, setBulkDelay] = useState(2000);
+  const [downloadSubMode, setDownloadSubMode] = useState<'single' | 'bulk'>(() => initialEnv.downloadSubMode || 'single');
+  const [bulkTargetType, setBulkTargetType] = useState<'thumbnails' | 'screenshots'>(() => initialEnv.bulkTargetType || 'thumbnails');
+  const [bulkInput, setBulkInput] = useState(() => initialEnv.bulkInput ?? 'ROYD-143\nSONE-763\nSSIS-088\nIPX-123\nMIDE-456');
+  const [bulkDelay, setBulkDelay] = useState(() => initialEnv.bulkDelay || 2000);
   const [bulkItems, setBulkItems] = useState<BulkItem[]>([]);
   const [bulkRunning, setBulkRunning] = useState(false);
   const [bulkCurrentIndex, setBulkCurrentIndex] = useState(-1);
@@ -99,17 +111,21 @@ export default function App() {
     lastPollTime: '',
     lastStatus: 'Stopped'
   });
-  const [config, setConfig] = useState<BotConfig>({
-    botToken: '',
+  const [config, setConfig] = useState<BotConfig>(() => ({
+    botToken: initialEnv.botToken || '',
     botUsername: '',
-    mode: 'copy_to_all',
-    customSuffix: '\n\n✨ <i>Synced via MediaGroup Bot</i>',
-    watermarkText: '@MyChannel',
-    autoHashtags: true,
+    lastChatId: initialEnv.lastChatId || '',
+    defaultUploadChannel: initialEnv.defaultUploadChannel || '',
+    dumpChannel: initialEnv.dumpChannel || '',
+    screenshotChannel: initialEnv.screenshotChannel || '',
+    mode: initialEnv.mode || 'javdb_metadata',
+    customSuffix: initialEnv.customSuffix ?? '\n\n✨ <i>Synced via MediaGroup Bot</i>',
+    watermarkText: initialEnv.watermarkText ?? '@MyChannel',
+    autoHashtags: initialEnv.autoHashtags ?? true,
     enabled: false,
-    deliveryMethod: 'both',
-    publicApiEnabled: true,
-  });
+    deliveryMethod: initialEnv.deliveryMethod || 'both',
+    publicApiEnabled: initialEnv.publicApiEnabled ?? true,
+  }));
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [actionLoading, setActionLoading] = useState(false);
@@ -126,28 +142,65 @@ export default function App() {
   const [simulating, setSimulating] = useState(false);
 
   // Code generator state
-  const [framework, setFramework] = useState<'python_javdb' | 'telegraf' | 'grammy'>('python_javdb');
+  const [framework, setFramework] = useState<'python_javdb' | 'telegraf' | 'grammy'>(() => initialEnv.framework || 'python_javdb');
   const [generatedCode, setGeneratedCode] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
 
   const hasLoadedInitialConfigRef = useRef(false);
 
-  // Restore saved token & chat ID from localStorage on mount
+  // Persist workspace & environment settings automatically to browser localStorage
   useEffect(() => {
-    const savedToken = localStorage.getItem('telegram_bot_token');
-    const savedChatId = localStorage.getItem('telegram_chat_id');
-    if (savedToken) setTokenInput(savedToken);
-    if (savedChatId) setUploadChatId(savedChatId);
-  }, []);
+    saveEnvPatch({
+      botToken: tokenInput,
+      lastChatId: uploadChatId,
+      defaultUploadChannel: config.defaultUploadChannel || '',
+      dumpChannel: config.dumpChannel || '',
+      screenshotChannel: config.screenshotChannel || '',
+      mode: config.mode,
+      customSuffix: config.customSuffix,
+      watermarkText: config.watermarkText,
+      autoHashtags: config.autoHashtags,
+      deliveryMethod: config.deliveryMethod,
+      publicApiEnabled: config.publicApiEnabled !== false,
+      activeTab,
+      downloadSubMode,
+      bulkTargetType,
+      bulkInput,
+      bulkDelay,
+      lookupCode,
+      framework,
+      sidebarCollapsed,
+    });
+  }, [
+    tokenInput,
+    uploadChatId,
+    config.defaultUploadChannel,
+    config.dumpChannel,
+    config.screenshotChannel,
+    config.mode,
+    config.customSuffix,
+    config.watermarkText,
+    config.autoHashtags,
+    config.deliveryMethod,
+    config.publicApiEnabled,
+    activeTab,
+    downloadSubMode,
+    bulkTargetType,
+    bulkInput,
+    bulkDelay,
+    lookupCode,
+    framework,
+    sidebarCollapsed,
+  ]);
 
   const handleTokenChange = (val: string) => {
     setTokenInput(val);
-    localStorage.setItem('telegram_bot_token', val);
+    saveEnvPatch({ botToken: val });
   };
 
   const handleChatIdChange = (val: string) => {
     setUploadChatId(val);
-    localStorage.setItem('telegram_chat_id', val);
+    saveEnvPatch({ lastChatId: val });
   };
 
   // Auto poll status & logs every 2.5 seconds
@@ -177,18 +230,51 @@ export default function App() {
         setBotInfo(data.botInfo);
         setStats(data.stats);
 
-        // Only set initial config/inputs once on mount to avoid overwriting user edits or deletions during polling
+        // Merge saved browser env with server config once on mount.
+        // If server restarted with empty fields, restore from localStorage and sync back to server.
         if (!hasLoadedInitialConfigRef.current) {
           hasLoadedInitialConfigRef.current = true;
-          setConfig(data.config);
+          const savedLocal = loadSavedEnv();
+          const serverCfg = data.config;
 
-          if (data.config.botToken) {
-            setTokenInput(prev => prev || data.config.botToken);
-            localStorage.setItem('telegram_bot_token', data.config.botToken);
+          const mergedConfig: BotConfig = {
+            ...serverCfg,
+            botToken: serverCfg.botToken || savedLocal.botToken || '',
+            lastChatId: serverCfg.lastChatId || savedLocal.lastChatId || '',
+            defaultUploadChannel: serverCfg.defaultUploadChannel || savedLocal.defaultUploadChannel || '',
+            dumpChannel: serverCfg.dumpChannel || savedLocal.dumpChannel || '',
+            screenshotChannel: serverCfg.screenshotChannel || savedLocal.screenshotChannel || '',
+            mode: savedLocal.mode || serverCfg.mode,
+            customSuffix: savedLocal.customSuffix ?? serverCfg.customSuffix,
+            watermarkText: savedLocal.watermarkText ?? serverCfg.watermarkText,
+            autoHashtags: savedLocal.autoHashtags ?? serverCfg.autoHashtags,
+            deliveryMethod: savedLocal.deliveryMethod || serverCfg.deliveryMethod,
+            publicApiEnabled: savedLocal.publicApiEnabled ?? serverCfg.publicApiEnabled ?? true,
+          };
+
+          setConfig(mergedConfig);
+
+          if (mergedConfig.botToken) {
+            setTokenInput(prev => prev || mergedConfig.botToken);
           }
-          if (data.config.lastChatId) {
-            setUploadChatId(prev => prev || data.config.lastChatId || '');
-            localStorage.setItem('telegram_chat_id', data.config.lastChatId);
+          if (mergedConfig.lastChatId) {
+            setUploadChatId(prev => prev || mergedConfig.lastChatId || '');
+          }
+
+          // Re-hydrate server config if browser had saved env that the server lost on restart
+          const serverNeedsSync =
+            (!serverCfg.botToken && Boolean(savedLocal.botToken)) ||
+            (!serverCfg.defaultUploadChannel && Boolean(savedLocal.defaultUploadChannel)) ||
+            (!serverCfg.dumpChannel && Boolean(savedLocal.dumpChannel)) ||
+            (!serverCfg.screenshotChannel && Boolean(savedLocal.screenshotChannel)) ||
+            (savedLocal.publicApiEnabled !== undefined && savedLocal.publicApiEnabled !== serverCfg.publicApiEnabled);
+
+          if (serverNeedsSync) {
+            fetch('/api/bot/config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(mergedConfig),
+            }).catch(() => {});
           }
         }
       }
@@ -343,16 +429,32 @@ export default function App() {
     }
   };
 
-  const handleFetchThumbnail = async (codeToFetch?: string) => {
-    const code = (codeToFetch || lookupCode).trim();
+  const handleFetchThumbnail = async (codeToFetch?: string, forceRefresh = false) => {
+    const code = (codeToFetch || lookupCode).trim().toUpperCase();
     if (!code) return;
-    setLookupLoading(true);
+
     setUploadMsg(null);
+
+    // Serve immediately from persistent browser local cache unless force-refreshed
+    if (!forceRefresh) {
+      const cached = getCachedMovie(code);
+      if (cached) {
+        setLookupResult(cached);
+        setLookupFromCache(true);
+        setCacheStats(getMovieCacheStats());
+        return;
+      }
+    }
+
+    setLookupLoading(true);
+    setLookupFromCache(false);
     try {
       const res = await fetch(`/api/javdb/lookup?code=${encodeURIComponent(code)}`);
       const data = await res.json();
       if (data.success && data.movie) {
         setLookupResult(data.movie);
+        setCachedMovie(code, data.movie);
+        setCacheStats(getMovieCacheStats());
       } else {
         setUploadMsg({ text: data.error || `Movie ${code} not found on JavDB.`, isError: true });
         setLookupResult(null);
@@ -362,6 +464,13 @@ export default function App() {
     } finally {
       setLookupLoading(false);
     }
+  };
+
+  const handleClearLocalCache = () => {
+    clearMovieCache();
+    setCacheStats(getMovieCacheStats());
+    setLookupFromCache(false);
+    setUploadMsg({ text: 'Cleared browser movie cache memory. Your saved env settings were preserved.' });
   };
 
   const handleUploadToTelegram = async (e: React.FormEvent) => {
@@ -719,6 +828,28 @@ export default function App() {
                 <span>Albums Synced:</span>
                 <span className="text-cyan-400 font-bold">{stats.albumsSynced}</span>
               </div>
+
+              <div className="pt-2 border-t border-slate-800/60 space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-mono">
+                  <span className="text-slate-400 flex items-center gap-1">
+                    <Database className="w-3 h-3 text-cyan-400" />
+                    <span>Local Env &amp; Cache</span>
+                  </span>
+                  <span className="text-emerald-400">SAVED</span>
+                </div>
+                <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
+                  <span>{cacheStats.count} cached ({cacheStats.sizeKB} KB)</span>
+                  {cacheStats.count > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearLocalCache}
+                      className="text-slate-400 hover:text-red-400 underline transition-colors"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           ) : (
             <div className="flex justify-center">
@@ -910,9 +1041,24 @@ export default function App() {
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
                     {/* Cover Image */}
                     <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl flex flex-col space-y-4">
-                      <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                      <div className="flex items-center justify-between border-b border-slate-800 pb-3 gap-2">
                         <span className="text-xs font-semibold uppercase tracking-wider text-white">Post Thumbnail</span>
-                        <span className="text-xs font-mono text-cyan-400 font-bold">{lookupResult.code}</span>
+                        <div className="flex items-center gap-2">
+                          {lookupFromCache && (
+                            <button
+                              type="button"
+                              onClick={() => handleFetchThumbnail(lookupResult.code, true)}
+                              disabled={lookupLoading}
+                              title="Loaded instantly from browser local cache — click to fetch fresh"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 hover:bg-emerald-500/20 text-[10px] font-mono transition-colors"
+                            >
+                              <Database className="w-2.5 h-2.5" />
+                              <span>Cached</span>
+                              <RefreshCw className={`w-2.5 h-2.5 ${lookupLoading ? 'animate-spin' : ''}`} />
+                            </button>
+                          )}
+                          <span className="text-xs font-mono text-cyan-400 font-bold">{lookupResult.code}</span>
+                        </div>
                       </div>
                       <div className="relative rounded-xl overflow-hidden bg-slate-950 border border-slate-800 flex items-center justify-center">
                         <img
