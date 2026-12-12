@@ -403,22 +403,26 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
   const code = normalizeAndValidateCode(rawCode);
   if (!code) return null;
 
-  const packageResult = await lookupWithJavdbPackage(code);
-  if (packageResult) return packageResult;
-
   const candidates = buildCodeCandidates(code);
+
+  // 1. Try the Python javdb==0.2.0 bridge first when .venv/bin/python or JAVDB_PYTHON is installed (e.g. Render)
+  for (const candidate of candidates) {
+    const packageResult = await lookupWithJavdbPackage(candidate);
+    if (packageResult) return packageResult;
+  }
+
+  // Match javdb-python/0.2.0 headers (avoids Cloudflare bot-fingerprint blocks triggered by spoofed Chrome UAs on cloud IPs)
   const headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.5',
-    'Referer': 'https://www.javdatabase.com/'
+    'User-Agent': 'javdb-python/0.2.0',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Encoding': 'identity',
   };
 
   try {
     let res: Response | null = null;
     let targetUrl = '';
 
-    // 1. Try direct movie URL for each canonical code candidate (e.g. ABP-138, ABP138)
+    // 2. Try direct movie URL for each canonical code candidate (e.g. ABP-138, ABP138)
     for (const candidate of candidates) {
       const directSlug = encodeURIComponent(candidate.toLowerCase());
       const directUrl = `https://www.javdatabase.com/movies/${directSlug}/`;
@@ -430,10 +434,10 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
       }
     }
 
-    // 2. Fallback to javdatabase.com search query
+    // 3. Fallback to javdatabase.com search query (matches javdb-python post_type=movies,uncensored)
     if (!res) {
       for (const candidate of candidates) {
-        const searchUrl = `https://www.javdatabase.com/?s=${encodeURIComponent(candidate)}`;
+        const searchUrl = `https://www.javdatabase.com/?post_type=movies%2Cuncensored&s=${encodeURIComponent(candidate)}&paged=1`;
         const searchRes = await fetchWithRetry(searchUrl, headers, 1);
         if (!searchRes || !searchRes.ok) continue;
         const searchHtml = await searchRes.text();
@@ -449,7 +453,7 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
       }
     }
 
-    // 3. Fallback to javdb.com if javdatabase.com didn't have the code or failed transiently
+    // 4. Fallback to javdb.com if javdatabase.com didn't have the code or failed transiently
     if (!res) {
       for (const candidate of candidates) {
         const fallbackMovie = await scrapeJavdbComFallback(candidate);
@@ -551,7 +555,14 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
     }
     const genres = Array.from(genresSet);
 
-    // Extract sample preview screenshots: support both DMM (pics.dmm.co.jp) and MGStage/Prestige (image.mgstage.com)
+    // Extract sample preview screenshots: data-image-href/src (all studios), DMM, and MGStage/Prestige
+    const dataImgSet = new Set<string>();
+    const dataImgMatches = html.matchAll(/data-image-(?:href|src)="(https?:\/\/[^"]+)"/gi);
+    for (const m of dataImgMatches) {
+      dataImgSet.add(m[1]);
+    }
+    const dataImgUrls = Array.from(dataImgSet);
+
     const dmmMatches = html.matchAll(/https:\/\/pics\.dmm\.co\.jp\/digital\/video\/[a-z0-9_/-]+\.jpg/gi);
     const dmmSet = new Set<string>();
     for (const m of dmmMatches) {
@@ -573,7 +584,15 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
     }
     const mgsHq = Array.from(mgsSet);
 
-    const samples = (dmmHq.length > 0 ? dmmHq : (mgsHq.length > 0 ? mgsHq : dmmUrls)).slice(0, 10);
+    const samples = (
+      dataImgUrls.length > 0
+        ? dataImgUrls
+        : dmmHq.length > 0
+        ? dmmHq
+        : mgsHq.length > 0
+        ? mgsHq
+        : dmmUrls
+    ).slice(0, 10);
 
     const descMatch = html.match(/<meta\s+name="description"\s+content="([^"]+)"/i);
     const description = descMatch ? decodeHtmlEntities(descMatch[1]) : '';
@@ -1717,12 +1736,17 @@ async function startServer() {
   });
 
   app.get('/api/v1/health', (req, res) => {
+    const pythonBridgeAvailable =
+      fs.existsSync(path.resolve(__dirname, 'javdb_lookup.py')) &&
+      (Boolean(process.env.JAVDB_PYTHON?.trim()) || fs.existsSync(path.resolve(__dirname, '.venv/bin/python')));
+
     res.json({
       success: true,
       status: 'ok',
       version: '1.0.0',
       authRequired: false,
       publicApiEnabled: currentConfig.publicApiEnabled,
+      pythonBridgeAvailable,
       rateLimit: {
         requestsPerMinute: PUBLIC_API_RATE_LIMIT,
         batchMaxCodes: 10
