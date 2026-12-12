@@ -27,6 +27,7 @@ interface BotConfig {
   autoHashtags: boolean;
   enabled: boolean;
   deliveryMethod: 'both' | 'channel_edit' | 'resend_album';
+  publicApiEnabled: boolean;
 }
 
 function loadConfigFromFile(): BotConfig {
@@ -43,6 +44,7 @@ function loadConfigFromFile(): BotConfig {
     autoHashtags: true,
     enabled: false,
     deliveryMethod: 'both',
+    publicApiEnabled: true,
   };
 
   try {
@@ -118,46 +120,130 @@ const activeMediaGroups = new Map<string, BufferedMediaGroup>();
 
 interface JavMovieData {
   code: string;
+  contentId: string;
   title: string;
   actress: string;
+  actresses: string[];
   date: string;
+  releaseDate: string;
+  runtime: string;
+  studio: string;
+  director: string;
+  series: string;
+  genres: string[];
   coverUrl: string;
   samples: string[];
   movieUrl: string;
   description: string;
 }
 
+const VALID_VIDEO_CODE_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{1,30}$/;
+
+function normalizeAndValidateCode(rawCode: string): string | null {
+  if (typeof rawCode !== 'string') return null;
+  const cleaned = rawCode.trim().toUpperCase();
+  if (!VALID_VIDEO_CODE_REGEX.test(cleaned)) return null;
+  return cleaned;
+}
+
+function isAllowedJavDatabaseUrl(candidate: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'https:' && parsed.hostname === 'www.javdatabase.com' && parsed.pathname.startsWith('/movies/');
+  } catch {
+    return false;
+  }
+}
+
+const MOVIE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const MOVIE_CACHE_MAX_SIZE = 500;
+const movieLookupCache = new Map<string, { data: JavMovieData; expiresAt: number }>();
+
+async function lookupMovieWithCache(rawCode: string): Promise<{ data: JavMovieData | null; cached: boolean }> {
+  const code = normalizeAndValidateCode(rawCode);
+  if (!code) return { data: null, cached: false };
+
+  const now = Date.now();
+  const cachedEntry = movieLookupCache.get(code);
+  if (cachedEntry && cachedEntry.expiresAt > now) {
+    return { data: cachedEntry.data, cached: true };
+  }
+
+  const fresh = await scrapeJavDatabase(code);
+  if (fresh) {
+    if (movieLookupCache.size >= MOVIE_CACHE_MAX_SIZE) {
+      const oldestKey = movieLookupCache.keys().next().value;
+      if (oldestKey) movieLookupCache.delete(oldestKey);
+    }
+    movieLookupCache.set(code, { data: fresh, expiresAt: now + MOVIE_CACHE_TTL_MS });
+  }
+  return { data: fresh, cached: false };
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
 async function lookupWithJavdbPackage(code: string): Promise<JavMovieData | null> {
-  const python = process.env.JAVDB_PYTHON || path.resolve(__dirname, '.venv/bin/python');
+  const configuredPython = process.env.JAVDB_PYTHON?.trim();
+  const venvPython = path.resolve(__dirname, '.venv/bin/python');
+  const python = configuredPython || venvPython;
   const bridge = path.resolve(__dirname, 'javdb_lookup.py');
+
+  // Skip the optional Python bridge cleanly if the venv/interpreter or script isn't present
+  if (!fs.existsSync(bridge)) return null;
+  if (!configuredPython && !fs.existsSync(venvPython)) return null;
+  if (configuredPython && configuredPython.includes(path.sep) && !fs.existsSync(configuredPython)) return null;
+
   try {
     const { stdout } = await execFileAsync(python, [bridge, code], {
       timeout: 30_000,
       maxBuffer: 2 * 1024 * 1024,
     });
     const movie = JSON.parse(stdout);
+    const actresses: string[] = Array.isArray(movie.actresses) ? movie.actresses : [];
+    const genres: string[] = Array.isArray(movie.genres) ? movie.genres : [];
+    const releaseDate = movie.release_date || '';
     return {
       code: movie.dvd_id || code,
+      contentId: movie.content_id || '',
       title: movie.title || code,
-      actress: Array.isArray(movie.actresses) ? movie.actresses.join(', ') : '',
-      date: movie.release_date || '',
+      actress: actresses.join(', '),
+      actresses,
+      date: releaseDate,
+      releaseDate,
+      runtime: movie.runtime || '',
+      studio: movie.studio || '',
+      director: movie.director || '',
+      series: movie.series || '',
+      genres,
       coverUrl: movie.poster || '',
       samples: Array.isArray(movie.preview_images) ? movie.preview_images.slice(0, 10) : [],
-      movieUrl: movie.link || `https://www.javdatabase.com/movies/${code.toLowerCase()}/`,
+      movieUrl: movie.link || `https://www.javdatabase.com/movies/${encodeURIComponent(code.toLowerCase())}/`,
       description: movie.plot || '',
     };
   } catch (err: any) {
+    if (err?.code === 'ENOENT') return null;
     console.warn(`javdb package lookup failed for ${code}:`, err?.message || err);
     return null;
   }
 }
 
 async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> {
-  const code = rawCode.trim().toUpperCase();
+  const code = normalizeAndValidateCode(rawCode);
+  if (!code) return null;
+
   const packageResult = await lookupWithJavdbPackage(code);
   if (packageResult) return packageResult;
 
-  const directSlug = code.toLowerCase();
+  const directSlug = encodeURIComponent(code.toLowerCase());
   const directUrl = `https://www.javdatabase.com/movies/${directSlug}/`;
   
   const headers = {
@@ -177,13 +263,19 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
       if (!searchRes.ok) return null;
       const searchHtml = await searchRes.text();
       const matchLink = searchHtml.match(/href="(https:\/\/www\.javdatabase\.com\/movies\/[a-z0-9-]+(?:\/)?)"/i);
-      if (!matchLink) return null;
+      if (!matchLink || !isAllowedJavDatabaseUrl(matchLink[1])) return null;
       targetUrl = matchLink[1];
       res = await fetch(targetUrl, { headers });
       if (!res.ok) return null;
     }
 
     const html = await res.text();
+
+    // Extract DVD ID / Content ID
+    const dvdIdMatch = html.match(/<b>DVD ID:\s*<\/b>\s*([^<\n]+)/i);
+    const resolvedCode = dvdIdMatch ? decodeHtmlEntities(dvdIdMatch[1].trim()).toUpperCase() : code;
+    const contentIdMatch = html.match(/<b>Content ID:\s*<\/b>\s*([^<\n]+)/i);
+    const contentId = contentIdMatch ? decodeHtmlEntities(contentIdMatch[1].trim()) : '';
 
     // Extract cover image
     let coverUrl = '';
@@ -198,7 +290,7 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
     }
 
     // Extract title
-    let title = code;
+    let title = resolvedCode;
     const customTitleMatch = html.match(/<b>Title:\s*<\/b>\s*([^<]+)/i) || html.match(/<h1[^>]*>([^<]+)<\/h1>/i);
     if (customTitleMatch) {
       title = customTitleMatch[1].replace(/^[A-Za-z0-9_-]+\s*-\s*/, '').trim();
@@ -209,29 +301,66 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
       }
     }
 
-    // Extract actress
-    let actress = '';
-    const idolMatch = html.match(/href="https:\/\/www\.javdatabase\.com\/idols\/[^"]+">([^<]+)<\/a>/i);
-    if (idolMatch) {
-      actress = idolMatch[1].trim();
-    } else {
+    // Extract all actresses
+    const actressesSet = new Set<string>();
+    const idolsSectionMatch = html.match(/<b>Idol\(s\)\/Actress\(es\):\s*<\/b>([\s\S]*?)<\/p>/i);
+    const idolSource = idolsSectionMatch ? idolsSectionMatch[1] : html;
+    const idolMatches = idolSource.matchAll(/href="https:\/\/www\.javdatabase\.com\/idols\/[^"]+">([^<]+)<\/a>/gi);
+    for (const m of idolMatches) {
+      const name = decodeHtmlEntities(m[1].trim());
+      if (name && name.toLowerCase() !== 'all idols') {
+        actressesSet.add(name);
+      }
+    }
+    if (actressesSet.size === 0) {
       const featuredMatch = html.match(/([^<]+?)\s+is the featured actress in the JAV movie/i);
       if (featuredMatch) {
-        actress = featuredMatch[1].trim();
+        actressesSet.add(decodeHtmlEntities(featuredMatch[1].trim()));
       } else {
         const titleParts = title.split(' - ');
         if (titleParts.length >= 2) {
-          actress = titleParts[1].trim();
+          actressesSet.add(decodeHtmlEntities(titleParts[1].trim()));
         }
       }
     }
+    const actresses = Array.from(actressesSet);
+    const actress = actresses.join(', ');
 
-    // Extract release date
-    let date = '';
-    const dateMatch = html.match(/<meta\s+property="og:updated_time"\s+content="([^"T]+)/i) || html.match(/Release Date:[^<]*<[^>]+>([^<]+)/i);
-    if (dateMatch) {
-      date = dateMatch[1].trim();
+    // Extract release date (prefer explicit Release Date field over og:updated_time)
+    let releaseDate = '';
+    const explicitDateMatch = html.match(/<b>Release Date:\s*<\/b>\s*([^<\n]+)/i);
+    if (explicitDateMatch) {
+      releaseDate = explicitDateMatch[1].trim();
+    } else {
+      const fallbackDateMatch = html.match(/Release Date:[^<]*<[^>]+>([^<]+)/i) || html.match(/<meta\s+property="og:updated_time"\s+content="([^"T]+)/i);
+      if (fallbackDateMatch) {
+        releaseDate = fallbackDateMatch[1].trim();
+      }
     }
+
+    // Extract runtime, studio, director, series, genres
+    const runtimeMatch = html.match(/<b>Runtime:\s*<\/b>\s*([^<\n]+)/i);
+    const runtime = runtimeMatch ? decodeHtmlEntities(runtimeMatch[1].trim()) : '';
+
+    const studioMatch = html.match(/<b>Studio:\s*<\/b>[\s\S]*?<a[^>]+>([^<]+)<\/a>/i);
+    const studio = studioMatch ? decodeHtmlEntities(studioMatch[1].trim()) : '';
+
+    const directorMatch = html.match(/<b>Director:\s*<\/b>[\s\S]*?<a[^>]+>([^<]+)<\/a>/i);
+    const director = directorMatch ? decodeHtmlEntities(directorMatch[1].trim()) : '';
+
+    const seriesMatch = html.match(/<b>(?:JAV )?Series:\s*<\/b>[\s\S]*?<a[^>]+>([^<]+)<\/a>/i);
+    const series = seriesMatch ? decodeHtmlEntities(seriesMatch[1].trim()) : '';
+
+    const genresSet = new Set<string>();
+    const genresSectionMatch = html.match(/<b>Genre\(s\):\s*<\/b>([\s\S]*?)<\/p>/i);
+    if (genresSectionMatch) {
+      const genreMatches = genresSectionMatch[1].matchAll(/<a[^>]+>([^<]+)<\/a>/gi);
+      for (const gm of genreMatches) {
+        const g = decodeHtmlEntities(gm[1].trim());
+        if (g) genresSet.add(g);
+      }
+    }
+    const genres = Array.from(genresSet);
 
     // Extract sample preview screenshots (Strictly High Quality 'jp' images, deduplicated)
     const sampleMatches = html.matchAll(/https:\/\/pics\.dmm\.co\.jp\/digital\/video\/[a-z0-9_/-]+\.jpg/gi);
@@ -248,13 +377,21 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
     const samples = (hqUrls.length > 0 ? hqUrls : allUrls).slice(0, 10);
 
     const descMatch = html.match(/<meta\s+name="description"\s+content="([^"]+)"/i);
-    const description = descMatch ? descMatch[1] : '';
+    const description = descMatch ? decodeHtmlEntities(descMatch[1]) : '';
 
     return {
-      code,
-      title,
+      code: resolvedCode,
+      contentId,
+      title: decodeHtmlEntities(title),
       actress,
-      date,
+      actresses,
+      date: releaseDate,
+      releaseDate,
+      runtime,
+      studio,
+      director,
+      series,
+      genres,
       coverUrl,
       samples,
       movieUrl: targetUrl,
@@ -1268,7 +1405,7 @@ async function startServer() {
   });
 
   app.post('/api/bot/config', async (req, res) => {
-    const { botToken, defaultUploadChannel, dumpChannel, screenshotChannel, mode, customSuffix, watermarkText, autoHashtags, deliveryMethod } = req.body;
+    const { botToken, defaultUploadChannel, dumpChannel, screenshotChannel, mode, customSuffix, watermarkText, autoHashtags, deliveryMethod, publicApiEnabled } = req.body;
     
     currentConfig = {
       ...currentConfig,
@@ -1281,6 +1418,7 @@ async function startServer() {
       watermarkText: watermarkText !== undefined ? watermarkText : currentConfig.watermarkText,
       autoHashtags: autoHashtags !== undefined ? autoHashtags : currentConfig.autoHashtags,
       deliveryMethod: deliveryMethod !== undefined ? deliveryMethod : currentConfig.deliveryMethod,
+      publicApiEnabled: typeof publicApiEnabled === 'boolean' ? publicApiEnabled : currentConfig.publicApiEnabled,
     };
 
     saveConfigToFile(currentConfig);
@@ -1327,17 +1465,343 @@ async function startServer() {
     res.json({ success: true, logs: botLogs });
   });
 
-  // JavDB lookup endpoint
-  app.get('/api/javdb/lookup', async (req, res) => {
-    const code = (req.query.code as string || '').trim();
-    if (!code) {
-      return res.status(400).json({ success: false, error: 'Code is required (e.g. ROYD-143)' });
+  // =========================================================================
+  // PUBLIC UNAUTHENTICATED VIDEO METADATA API (/api/v1/*)
+  // =========================================================================
+  const publicApiRateBucket = new Map<string, { count: number; resetAt: number }>();
+  const PUBLIC_API_RATE_LIMIT = 60; // requests per minute per IP
+  const PUBLIC_API_WINDOW_MS = 60 * 1000;
+
+  app.use('/api/v1', (req, res, next) => {
+    // Allow cross-origin calls strictly on the unauthenticated public read-only API
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+
+    // Always allow health and OpenAPI schema discovery to report status
+    if (req.path === '/health' || req.path === '/openapi.json') {
+      return next();
+    }
+
+    if (!currentConfig.publicApiEnabled) {
+      return res.status(403).json({
+        success: false,
+        error: 'Public unauthenticated API is currently disabled by the site administrator.',
+        code: 'PUBLIC_API_DISABLED'
+      });
+    }
+
+    // Per-IP rate limit
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const bucket = publicApiRateBucket.get(clientIp);
+    if (!bucket || bucket.resetAt <= now) {
+      publicApiRateBucket.set(clientIp, { count: 1, resetAt: now + PUBLIC_API_WINDOW_MS });
+    } else if (bucket.count >= PUBLIC_API_RATE_LIMIT) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        success: false,
+        error: `Rate limit exceeded (${PUBLIC_API_RATE_LIMIT} requests/min). Retry in ${retryAfterSec}s.`,
+        code: 'RATE_LIMITED'
+      });
+    } else {
+      bucket.count++;
+    }
+
+    next();
+  });
+
+  app.get('/api/v1/health', (req, res) => {
+    res.json({
+      success: true,
+      status: 'ok',
+      version: '1.0.0',
+      authRequired: false,
+      publicApiEnabled: currentConfig.publicApiEnabled,
+      rateLimit: {
+        requestsPerMinute: PUBLIC_API_RATE_LIMIT,
+        batchMaxCodes: 10
+      },
+      endpoints: [
+        'GET /api/v1/search?code=ROYD-143',
+        'GET /api/v1/videos/:code',
+        'POST /api/v1/batch',
+        'GET /api/v1/extract?text=...',
+        'POST /api/v1/extract',
+        'GET /api/v1/openapi.json',
+        'GET /api/v1/health'
+      ]
+    });
+  });
+
+  app.get('/api/v1/openapi.json', (req, res) => {
+    const protocol = (req.headers['x-forwarded-proto'] as string)?.split(',')[0] || req.protocol || 'https';
+    const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+    const serverUrl = `${protocol}://${host}`;
+
+    res.json({
+      openapi: '3.0.3',
+      info: {
+        title: 'Public Video Metadata & Cover Lookup API',
+        version: '1.0.0',
+        description: 'Open, unauthenticated REST API to search any video code and retrieve cover image URL, sample screenshots, actresses, studio, director, genres, release date, runtime, and description.'
+      },
+      servers: [{ url: serverUrl }],
+      paths: {
+        '/api/v1/search': {
+          get: {
+            summary: 'Search video details by code',
+            description: 'Returns cover URL, metadata, actresses, genres, studio, director, runtime, and preview screenshots for a video code. No authentication required.',
+            parameters: [
+              {
+                name: 'code',
+                in: 'query',
+                required: true,
+                schema: { type: 'string', example: 'ROYD-143' },
+                description: 'Video code to search (alias: q)'
+              }
+            ],
+            responses: {
+              '200': { description: 'Video metadata found' },
+              '400': { description: 'Missing or invalid video code' },
+              '403': { description: 'Public API disabled' },
+              '404': { description: 'Video code not found' }
+            }
+          }
+        },
+        '/api/v1/videos/{code}': {
+          get: {
+            summary: 'Get video details by path parameter',
+            parameters: [
+              {
+                name: 'code',
+                in: 'path',
+                required: true,
+                schema: { type: 'string', example: 'ROYD-143' }
+              }
+            ],
+            responses: {
+              '200': { description: 'Video metadata found' },
+              '400': { description: 'Invalid video code' },
+              '404': { description: 'Video code not found' }
+            }
+          }
+        },
+        '/api/v1/batch': {
+          post: {
+            summary: 'Batch lookup up to 10 video codes',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      codes: { type: 'array', items: { type: 'string' }, maxItems: 10, example: ['ROYD-143', 'SONE-763'] },
+                      text: { type: 'string', description: 'Optional raw text containing video codes to extract and look up' }
+                    }
+                  }
+                }
+              }
+            },
+            responses: {
+              '200': { description: 'Batch lookup results' },
+              '400': { description: 'No valid video codes provided' }
+            }
+          }
+        },
+        '/api/v1/extract': {
+          post: {
+            summary: 'Extract video codes from raw text or logs',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['text'],
+                    properties: { text: { type: 'string' } }
+                  }
+                }
+              }
+            },
+            responses: { '200': { description: 'List of extracted video codes' } }
+          }
+        }
+      }
+    });
+  });
+
+  app.get('/api/v1/search', async (req, res) => {
+    const rawCode = String(req.query.code || req.query.q || '').trim();
+    if (!rawCode) {
+      return res.status(400).json({
+        success: false,
+        error: 'Query parameter "code" (or "q") is required. Example: /api/v1/search?code=ROYD-143',
+        code: 'MISSING_CODE'
+      });
+    }
+
+    const validCode = normalizeAndValidateCode(rawCode);
+    if (!validCode) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid video code format. Use alphanumeric characters, hyphens, or underscores (e.g. ROYD-143).',
+        code: 'INVALID_CODE'
+      });
     }
 
     try {
-      const movieData = await scrapeJavDatabase(code);
+      const { data, cached } = await lookupMovieWithCache(validCode);
+      if (!data) {
+        return res.status(404).json({
+          success: false,
+          error: `No video found for code "${validCode}".`,
+          code: 'NOT_FOUND'
+        });
+      }
+      res.json({
+        success: true,
+        cached,
+        data
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: 'Failed to retrieve video metadata.',
+        code: 'LOOKUP_ERROR'
+      });
+    }
+  });
+
+  app.get('/api/v1/videos/:code', async (req, res) => {
+    const validCode = normalizeAndValidateCode(req.params.code || '');
+    if (!validCode) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid video code format. Example: /api/v1/videos/ROYD-143',
+        code: 'INVALID_CODE'
+      });
+    }
+
+    try {
+      const { data, cached } = await lookupMovieWithCache(validCode);
+      if (!data) {
+        return res.status(404).json({
+          success: false,
+          error: `No video found for code "${validCode}".`,
+          code: 'NOT_FOUND'
+        });
+      }
+      res.json({
+        success: true,
+        cached,
+        data
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: 'Failed to retrieve video metadata.',
+        code: 'LOOKUP_ERROR'
+      });
+    }
+  });
+
+  app.post('/api/v1/batch', async (req, res) => {
+    const body = req.body || {};
+    let rawCodes: string[] = [];
+
+    if (Array.isArray(body.codes)) {
+      rawCodes = body.codes.filter((c: unknown): c is string => typeof c === 'string');
+    } else if (typeof body.text === 'string') {
+      rawCodes = extractJavCodesFromText(body.text);
+    }
+
+    const uniqueValidCodes: string[] = [];
+    const seen = new Set<string>();
+    for (const rc of rawCodes) {
+      const valid = normalizeAndValidateCode(rc);
+      if (valid && !seen.has(valid)) {
+        seen.add(valid);
+        uniqueValidCodes.push(valid);
+      }
+      if (uniqueValidCodes.length >= 10) break;
+    }
+
+    if (uniqueValidCodes.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Provide a non-empty "codes" array (max 10) or "text" containing video codes.',
+        code: 'MISSING_CODES'
+      });
+    }
+
+    const results: JavMovieData[] = [];
+    const notFound: string[] = [];
+
+    for (const code of uniqueValidCodes) {
+      try {
+        const { data } = await lookupMovieWithCache(code);
+        if (data) {
+          results.push(data);
+        } else {
+          notFound.push(code);
+        }
+      } catch {
+        notFound.push(code);
+      }
+    }
+
+    res.json({
+      success: true,
+      requested: uniqueValidCodes.length,
+      found: results.length,
+      results,
+      notFound
+    });
+  });
+
+  app.get('/api/v1/extract', (req, res) => {
+    const text = String(req.query.text || '').slice(0, 50_000);
+    const codes = extractJavCodesFromText(text);
+    res.json({
+      success: true,
+      count: codes.length,
+      codes
+    });
+  });
+
+  app.post('/api/v1/extract', (req, res) => {
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.slice(0, 50_000) : '';
+    const codes = extractJavCodesFromText(rawText);
+    res.json({
+      success: true,
+      count: codes.length,
+      codes
+    });
+  });
+
+  // JavDB lookup endpoint (internal UI)
+  app.get('/api/javdb/lookup', async (req, res) => {
+    const rawCode = (req.query.code as string || '').trim();
+    if (!rawCode) {
+      return res.status(400).json({ success: false, error: 'Code is required (e.g. ROYD-143)' });
+    }
+    const validCode = normalizeAndValidateCode(rawCode);
+    if (!validCode) {
+      return res.status(400).json({ success: false, error: 'Invalid movie code format.' });
+    }
+
+    try {
+      const { data: movieData } = await lookupMovieWithCache(validCode);
       if (!movieData) {
-        return res.status(404).json({ success: false, error: `Movie ${code} not found on JavDB.` });
+        return res.status(404).json({ success: false, error: `Movie ${validCode} not found on JavDB.` });
       }
       res.json({ success: true, movie: movieData });
     } catch (err: any) {

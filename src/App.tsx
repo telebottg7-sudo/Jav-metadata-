@@ -4,8 +4,9 @@ import {
   Copy, Check, Send, ShieldCheck, Layers, Zap, AlertCircle, Key, 
   Radio, RadioTower, Sparkles, MessageSquare, Terminal, ExternalLink, ArrowRight,
   ListFilter, Clock, CheckCircle, XCircle, Trash2, Sliders, FileText,
-  Menu, X, ChevronLeft, ChevronRight, Activity
+  Menu, X, ChevronLeft, ChevronRight, Activity, Globe
 } from 'lucide-react';
+import ApiDocsPage from './components/ApiDocsPage';
 
 export interface BulkItem {
   id: string;
@@ -29,6 +30,7 @@ interface BotConfig {
   autoHashtags: boolean;
   enabled: boolean;
   deliveryMethod: 'both' | 'channel_edit' | 'resend_album';
+  publicApiEnabled?: boolean;
 }
 
 interface BotStatusResponse {
@@ -61,7 +63,12 @@ interface SimulatedItem {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'thumbnail_downloader' | 'bot_control' | 'rules' | 'simulator' | 'code' | 'logs'>('thumbnail_downloader');
+  const [activeTab, setActiveTab] = useState<'thumbnail_downloader' | 'api_docs' | 'bot_control' | 'rules' | 'simulator' | 'code' | 'logs'>(() => {
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/api-docs')) {
+      return 'api_docs';
+    }
+    return 'thumbnail_downloader';
+  });
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
@@ -101,6 +108,7 @@ export default function App() {
     autoHashtags: true,
     enabled: false,
     deliveryMethod: 'both',
+    publicApiEnabled: true,
   });
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -291,6 +299,25 @@ export default function App() {
       }
     } catch (err: any) {
       setFeedbackMsg({ text: err.message, isError: true });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleTogglePublicApi = async (enabled: boolean) => {
+    setActionLoading(true);
+    try {
+      const res = await fetch('/api/bot/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ publicApiEnabled: enabled })
+      });
+      const data = await res.json();
+      if (data.success && data.config) {
+        setConfig(data.config);
+      }
+    } catch (err) {
+      console.error('Failed to toggle public API setting', err);
     } finally {
       setActionLoading(false);
     }
@@ -499,6 +526,15 @@ export default function App() {
       description: 'Single & Auto Bulk JavDB Scraper'
     },
     {
+      id: 'api_docs' as const,
+      label: 'Public API & Docs',
+      shortLabel: 'API Docs',
+      icon: Globe,
+      badge: config.publicApiEnabled === false ? 'Off' : 'No Auth',
+      badgeColor: config.publicApiEnabled === false ? 'slate' : 'emerald',
+      description: 'Open Video Search API & AI Agent Prompt'
+    },
+    {
       id: 'bot_control' as const,
       label: 'Bot Controller',
       shortLabel: 'Bot Engine',
@@ -613,6 +649,12 @@ export default function App() {
                 onClick={() => {
                   setActiveTab(item.id);
                   setSidebarOpen(false);
+                  if (typeof window !== 'undefined') {
+                    const nextPath = item.id === 'api_docs' ? '/api-docs' : '/';
+                    if (window.location.pathname !== nextPath) {
+                      window.history.replaceState({}, '', nextPath);
+                    }
+                  }
                 }}
                 className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-xs font-medium transition-all group relative ${
                   isActive
@@ -748,6 +790,15 @@ export default function App() {
 
         {/* Main Body */}
         <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-8">
+        {/* PUBLIC API & DOCS TAB */}
+        {activeTab === 'api_docs' && (
+          <ApiDocsPage
+            publicApiEnabled={config.publicApiEnabled !== false}
+            onTogglePublicApi={handleTogglePublicApi}
+            savingConfig={actionLoading}
+          />
+        )}
+
         {/* JAVDB THUMBNAIL DOWNLOADER TAB */}
         {activeTab === 'thumbnail_downloader' && (
           <div className="space-y-8">

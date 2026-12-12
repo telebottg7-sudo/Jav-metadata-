@@ -10,5 +10,6 @@
   "watermarkText": "@MyChannel",
   "autoHashtags": true,
   "enabled": false,
-  "deliveryMethod": "both"
+  "deliveryMethod": "both",
+  "publicApiEnabled": true
 }
