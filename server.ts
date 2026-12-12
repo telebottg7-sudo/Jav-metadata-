@@ -141,9 +141,25 @@ const VALID_VIDEO_CODE_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{1,30}$/;
 
 function normalizeAndValidateCode(rawCode: string): string | null {
   if (typeof rawCode !== 'string') return null;
-  const cleaned = rawCode.trim().toUpperCase();
+  // Normalize whitespace/underscores to hyphens (e.g. "abp 138" or "ABP_138" -> "ABP-138")
+  const cleaned = rawCode.trim().replace(/[\s_]+/g, '-').replace(/-+/g, '-').toUpperCase();
   if (!VALID_VIDEO_CODE_REGEX.test(cleaned)) return null;
   return cleaned;
+}
+
+function buildCodeCandidates(code: string): string[] {
+  const candidates = new Set<string>([code]);
+  // Add hyphenated form if user omitted hyphen (e.g. ABP138 -> ABP-138)
+  const noHyphenMatch = code.match(/^([0-9]*[A-Z]{2,8})(\d{2,6})$/);
+  if (noHyphenMatch) {
+    candidates.add(`${noHyphenMatch[1]}-${noHyphenMatch[2]}`);
+  }
+  // Add unpadded number form if zero-padded beyond 3 digits (e.g. ABP-00138 -> ABP-138)
+  const paddedMatch = code.match(/^([0-9]*[A-Z]{2,8})-0+(\d{3,})$/);
+  if (paddedMatch) {
+    candidates.add(`${paddedMatch[1]}-${paddedMatch[2]}`);
+  }
+  return Array.from(candidates);
 }
 
 function isAllowedJavDatabaseUrl(candidate: string): boolean {
@@ -155,6 +171,40 @@ function isAllowedJavDatabaseUrl(candidate: string): boolean {
   }
 }
 
+function isAllowedJavdbComUrl(candidate: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'https:' && parsed.hostname === 'javdb.com' && /^\/v\/[A-Za-z0-9]+$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchWithRetry(url: string, headers: Record<string, string>, retries = 1): Promise<Response | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(12_000),
+      });
+      // Retry on transient upstream/Cloudflare statuses
+      if (attempt < retries && (res.status === 403 || res.status === 429 || res.status >= 500)) {
+        await new Promise(r => setTimeout(r, 350 * (attempt + 1)));
+        continue;
+      }
+      return res;
+    } catch {
+      if (attempt < retries) {
+        await new Promise(r => setTimeout(r, 350 * (attempt + 1)));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 const MOVIE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MOVIE_CACHE_MAX_SIZE = 500;
 const movieLookupCache = new Map<string, { data: JavMovieData; expiresAt: number }>();
@@ -164,9 +214,12 @@ async function lookupMovieWithCache(rawCode: string): Promise<{ data: JavMovieDa
   if (!code) return { data: null, cached: false };
 
   const now = Date.now();
-  const cachedEntry = movieLookupCache.get(code);
-  if (cachedEntry && cachedEntry.expiresAt > now) {
-    return { data: cachedEntry.data, cached: true };
+  const candidates = buildCodeCandidates(code);
+  for (const candidate of candidates) {
+    const cachedEntry = movieLookupCache.get(candidate);
+    if (cachedEntry && cachedEntry.expiresAt > now) {
+      return { data: cachedEntry.data, cached: true };
+    }
   }
 
   const fresh = await scrapeJavDatabase(code);
@@ -176,19 +229,26 @@ async function lookupMovieWithCache(rawCode: string): Promise<{ data: JavMovieDa
       if (oldestKey) movieLookupCache.delete(oldestKey);
     }
     movieLookupCache.set(code, { data: fresh, expiresAt: now + MOVIE_CACHE_TTL_MS });
+    if (fresh.code && fresh.code !== code) {
+      movieLookupCache.set(fresh.code, { data: fresh, expiresAt: now + MOVIE_CACHE_TTL_MS });
+    }
   }
   return { data: fresh, cached: false };
 }
 
 function decodeHtmlEntities(text: string): string {
   return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\u00a0/g, ' ')
     .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
     .replace(/&#0*39;|&apos;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 async function lookupWithJavdbPackage(code: string): Promise<JavMovieData | null> {
@@ -236,6 +296,109 @@ async function lookupWithJavdbPackage(code: string): Promise<JavMovieData | null
   }
 }
 
+async function scrapeJavdbComFallback(code: string): Promise<JavMovieData | null> {
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+  };
+
+  try {
+    const searchUrl = `https://javdb.com/search?q=${encodeURIComponent(code)}&f=all`;
+    const searchRes = await fetchWithRetry(searchUrl, headers, 1);
+    if (!searchRes || !searchRes.ok) return null;
+    const searchHtml = await searchRes.text();
+
+    // Find the first matching video card link (/v/...)
+    const vMatch = searchHtml.match(/href="(\/v\/[A-Za-z0-9]+)"/);
+    if (!vMatch) return null;
+
+    const detailUrl = `https://javdb.com${vMatch[1]}`;
+    if (!isAllowedJavdbComUrl(detailUrl)) return null;
+
+    const detailRes = await fetchWithRetry(detailUrl, headers, 1);
+    if (!detailRes || !detailRes.ok) return null;
+    const html = await detailRes.text();
+
+    // Skip login-gated pages
+    if (/<title>[^<]*Sign in/i.test(html)) return null;
+
+    const titleMatch = html.match(/<strong class="current-title">([^<]+)<\/strong>/i)
+      || html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i);
+    const title = titleMatch ? decodeHtmlEntities(titleMatch[1]) : code;
+
+    const coverMatch = html.match(/class="video-cover"[^>]*src="([^"]+)"/i)
+      || html.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
+    const coverUrl = coverMatch ? coverMatch[1] : '';
+
+    const sampleSet = new Set<string>();
+    const sampleMatches = html.matchAll(/class="tile-item"[^>]*href="(https:\/\/[^"]+)"/gi);
+    for (const m of sampleMatches) {
+      sampleSet.add(m[1]);
+    }
+    const samples = Array.from(sampleSet).slice(0, 10);
+
+    const extractPanelText = (labelRegex: RegExp): string => {
+      const blocks = html.matchAll(/<div class="panel-block">([\s\S]*?)<\/div>/gi);
+      for (const b of blocks) {
+        const plain = decodeHtmlEntities(b[1].replace(/<[^>]+>/g, ' '));
+        if (labelRegex.test(plain)) {
+          return plain.replace(labelRegex, '').trim();
+        }
+      }
+      return '';
+    };
+
+    const extractPanelLinks = (labelRegex: RegExp): string[] => {
+      const blocks = html.matchAll(/<div class="panel-block">([\s\S]*?)<\/div>/gi);
+      for (const b of blocks) {
+        const plain = decodeHtmlEntities(b[1].replace(/<[^>]+>/g, ' '));
+        if (labelRegex.test(plain)) {
+          const items = new Set<string>();
+          for (const lm of b[1].matchAll(/<a[^>]+>([^<]+)<\/a>/gi)) {
+            const val = decodeHtmlEntities(lm[1]);
+            if (val) items.add(val);
+          }
+          return Array.from(items);
+        }
+      }
+      return [];
+    };
+
+    const releaseDate = extractPanelText(/^Released Date:\s*/i);
+    const runtime = extractPanelText(/^Duration:\s*/i);
+    const director = extractPanelText(/^Director:\s*/i);
+    const studio = extractPanelText(/^Maker:\s*/i) || extractPanelText(/^Publisher:\s*/i);
+    const series = extractPanelText(/^Series:\s*/i);
+    const genres = extractPanelLinks(/^Tags:\s*/i);
+    const actresses = extractPanelLinks(/^Actor\(s\):\s*/i);
+
+    if (!coverUrl && title === code) return null;
+
+    return {
+      code,
+      contentId: '',
+      title,
+      actress: actresses.join(', '),
+      actresses,
+      date: releaseDate,
+      releaseDate,
+      runtime,
+      studio,
+      director,
+      series,
+      genres,
+      coverUrl,
+      samples,
+      movieUrl: detailUrl,
+      description: `${code} - ${title}`,
+    };
+  } catch (err) {
+    console.warn('scrapeJavdbComFallback error:', err);
+    return null;
+  }
+}
+
 async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> {
   const code = normalizeAndValidateCode(rawCode);
   if (!code) return null;
@@ -243,9 +406,7 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
   const packageResult = await lookupWithJavdbPackage(code);
   if (packageResult) return packageResult;
 
-  const directSlug = encodeURIComponent(code.toLowerCase());
-  const directUrl = `https://www.javdatabase.com/movies/${directSlug}/`;
-  
+  const candidates = buildCodeCandidates(code);
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -254,28 +415,56 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
   };
 
   try {
-    let res = await fetch(directUrl, { headers });
-    let targetUrl = directUrl;
+    let res: Response | null = null;
+    let targetUrl = '';
 
-    if (!res.ok || res.status === 404) {
-      const searchUrl = `https://www.javdatabase.com/?s=${encodeURIComponent(code)}`;
-      const searchRes = await fetch(searchUrl, { headers });
-      if (!searchRes.ok) return null;
-      const searchHtml = await searchRes.text();
-      const matchLink = searchHtml.match(/href="(https:\/\/www\.javdatabase\.com\/movies\/[a-z0-9-]+(?:\/)?)"/i);
-      if (!matchLink || !isAllowedJavDatabaseUrl(matchLink[1])) return null;
-      targetUrl = matchLink[1];
-      res = await fetch(targetUrl, { headers });
-      if (!res.ok) return null;
+    // 1. Try direct movie URL for each canonical code candidate (e.g. ABP-138, ABP138)
+    for (const candidate of candidates) {
+      const directSlug = encodeURIComponent(candidate.toLowerCase());
+      const directUrl = `https://www.javdatabase.com/movies/${directSlug}/`;
+      const attempt = await fetchWithRetry(directUrl, headers, 1);
+      if (attempt && attempt.ok) {
+        res = attempt;
+        targetUrl = directUrl;
+        break;
+      }
+    }
+
+    // 2. Fallback to javdatabase.com search query
+    if (!res) {
+      for (const candidate of candidates) {
+        const searchUrl = `https://www.javdatabase.com/?s=${encodeURIComponent(candidate)}`;
+        const searchRes = await fetchWithRetry(searchUrl, headers, 1);
+        if (!searchRes || !searchRes.ok) continue;
+        const searchHtml = await searchRes.text();
+        const matchLink = searchHtml.match(/href="(https:\/\/www\.javdatabase\.com\/movies\/[a-z0-9-]+(?:\/)?)"/i);
+        if (matchLink && isAllowedJavDatabaseUrl(matchLink[1])) {
+          const detailRes = await fetchWithRetry(matchLink[1], headers, 1);
+          if (detailRes && detailRes.ok) {
+            res = detailRes;
+            targetUrl = matchLink[1];
+            break;
+          }
+        }
+      }
+    }
+
+    // 3. Fallback to javdb.com if javdatabase.com didn't have the code or failed transiently
+    if (!res) {
+      for (const candidate of candidates) {
+        const fallbackMovie = await scrapeJavdbComFallback(candidate);
+        if (fallbackMovie) return fallbackMovie;
+      }
+      return null;
     }
 
     const html = await res.text();
 
     // Extract DVD ID / Content ID
     const dvdIdMatch = html.match(/<b>DVD ID:\s*<\/b>\s*([^<\n]+)/i);
-    const resolvedCode = dvdIdMatch ? decodeHtmlEntities(dvdIdMatch[1].trim()).toUpperCase() : code;
+    const resolvedCode = dvdIdMatch ? decodeHtmlEntities(dvdIdMatch[1]).toUpperCase() : candidates[candidates.length - 1];
     const contentIdMatch = html.match(/<b>Content ID:\s*<\/b>\s*([^<\n]+)/i);
-    const contentId = contentIdMatch ? decodeHtmlEntities(contentIdMatch[1].trim()) : '';
+    const contentId = contentIdMatch ? decodeHtmlEntities(contentIdMatch[1]) : '';
 
     // Extract cover image
     let coverUrl = '';
@@ -307,7 +496,7 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
     const idolSource = idolsSectionMatch ? idolsSectionMatch[1] : html;
     const idolMatches = idolSource.matchAll(/href="https:\/\/www\.javdatabase\.com\/idols\/[^"]+">([^<]+)<\/a>/gi);
     for (const m of idolMatches) {
-      const name = decodeHtmlEntities(m[1].trim());
+      const name = decodeHtmlEntities(m[1]);
       if (name && name.toLowerCase() !== 'all idols') {
         actressesSet.add(name);
       }
@@ -315,11 +504,11 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
     if (actressesSet.size === 0) {
       const featuredMatch = html.match(/([^<]+?)\s+is the featured actress in the JAV movie/i);
       if (featuredMatch) {
-        actressesSet.add(decodeHtmlEntities(featuredMatch[1].trim()));
+        actressesSet.add(decodeHtmlEntities(featuredMatch[1]));
       } else {
         const titleParts = title.split(' - ');
         if (titleParts.length >= 2) {
-          actressesSet.add(decodeHtmlEntities(titleParts[1].trim()));
+          actressesSet.add(decodeHtmlEntities(titleParts[1]));
         }
       }
     }
@@ -330,51 +519,61 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
     let releaseDate = '';
     const explicitDateMatch = html.match(/<b>Release Date:\s*<\/b>\s*([^<\n]+)/i);
     if (explicitDateMatch) {
-      releaseDate = explicitDateMatch[1].trim();
+      releaseDate = decodeHtmlEntities(explicitDateMatch[1]);
     } else {
       const fallbackDateMatch = html.match(/Release Date:[^<]*<[^>]+>([^<]+)/i) || html.match(/<meta\s+property="og:updated_time"\s+content="([^"T]+)/i);
       if (fallbackDateMatch) {
-        releaseDate = fallbackDateMatch[1].trim();
+        releaseDate = decodeHtmlEntities(fallbackDateMatch[1]);
       }
     }
 
     // Extract runtime, studio, director, series, genres
     const runtimeMatch = html.match(/<b>Runtime:\s*<\/b>\s*([^<\n]+)/i);
-    const runtime = runtimeMatch ? decodeHtmlEntities(runtimeMatch[1].trim()) : '';
+    const runtime = runtimeMatch ? decodeHtmlEntities(runtimeMatch[1]) : '';
 
     const studioMatch = html.match(/<b>Studio:\s*<\/b>[\s\S]*?<a[^>]+>([^<]+)<\/a>/i);
-    const studio = studioMatch ? decodeHtmlEntities(studioMatch[1].trim()) : '';
+    const studio = studioMatch ? decodeHtmlEntities(studioMatch[1]) : '';
 
     const directorMatch = html.match(/<b>Director:\s*<\/b>[\s\S]*?<a[^>]+>([^<]+)<\/a>/i);
-    const director = directorMatch ? decodeHtmlEntities(directorMatch[1].trim()) : '';
+    const director = directorMatch ? decodeHtmlEntities(directorMatch[1]) : '';
 
     const seriesMatch = html.match(/<b>(?:JAV )?Series:\s*<\/b>[\s\S]*?<a[^>]+>([^<]+)<\/a>/i);
-    const series = seriesMatch ? decodeHtmlEntities(seriesMatch[1].trim()) : '';
+    const series = seriesMatch ? decodeHtmlEntities(seriesMatch[1]) : '';
 
     const genresSet = new Set<string>();
     const genresSectionMatch = html.match(/<b>Genre\(s\):\s*<\/b>([\s\S]*?)<\/p>/i);
     if (genresSectionMatch) {
       const genreMatches = genresSectionMatch[1].matchAll(/<a[^>]+>([^<]+)<\/a>/gi);
       for (const gm of genreMatches) {
-        const g = decodeHtmlEntities(gm[1].trim());
+        const g = decodeHtmlEntities(gm[1]);
         if (g) genresSet.add(g);
       }
     }
     const genres = Array.from(genresSet);
 
-    // Extract sample preview screenshots (Strictly High Quality 'jp' images, deduplicated)
-    const sampleMatches = html.matchAll(/https:\/\/pics\.dmm\.co\.jp\/digital\/video\/[a-z0-9_/-]+\.jpg/gi);
-    const rawSet = new Set<string>();
-    for (const m of sampleMatches) {
+    // Extract sample preview screenshots: support both DMM (pics.dmm.co.jp) and MGStage/Prestige (image.mgstage.com)
+    const dmmMatches = html.matchAll(/https:\/\/pics\.dmm\.co\.jp\/digital\/video\/[a-z0-9_/-]+\.jpg/gi);
+    const dmmSet = new Set<string>();
+    for (const m of dmmMatches) {
       const url = m[0];
       if (!url.endsWith('pl.jpg') && !url.endsWith('ps.jpg')) {
-        rawSet.add(url);
+        dmmSet.add(url);
       }
     }
+    const dmmUrls = Array.from(dmmSet);
+    const dmmHq = dmmUrls.filter(u => /jp-\d+\.jpg$/i.test(u));
 
-    const allUrls = Array.from(rawSet);
-    const hqUrls = allUrls.filter(u => /jp-\d+\.jpg$/i.test(u));
-    const samples = (hqUrls.length > 0 ? hqUrls : allUrls).slice(0, 10);
+    const mgsMatches = html.matchAll(/https:\/\/image\.mgstage\.com\/images\/[a-z0-9_/-]+\.(?:jpg|jpeg|webp)/gi);
+    const mgsSet = new Set<string>();
+    for (const m of mgsMatches) {
+      const url = m[0];
+      if (/cap_e_\d+/i.test(url)) {
+        mgsSet.add(url);
+      }
+    }
+    const mgsHq = Array.from(mgsSet);
+
+    const samples = (dmmHq.length > 0 ? dmmHq : (mgsHq.length > 0 ? mgsHq : dmmUrls)).slice(0, 10);
 
     const descMatch = html.match(/<meta\s+name="description"\s+content="([^"]+)"/i);
     const description = descMatch ? decodeHtmlEntities(descMatch[1]) : '';
@@ -399,7 +598,7 @@ async function scrapeJavDatabase(rawCode: string): Promise<JavMovieData | null> 
     };
   } catch (err) {
     console.error('scrapeJavDatabase error:', err);
-    return null;
+    return await scrapeJavdbComFallback(code);
   }
 }
 
